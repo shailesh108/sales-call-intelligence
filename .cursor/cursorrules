@@ -1,0 +1,441 @@
+# ============================================================
+#  SALES CALL INTELLIGENCE PLATFORM — CURSOR RULES
+#  Stack: Next.js 14 · TypeScript · Tailwind · Supabase · AI
+# ============================================================
+
+## 🧠 Project Overview
+
+You are building a full-stack AI-powered Sales Call Intelligence Platform.
+The system records / uploads audio files, transcribes them using OpenAI Whisper,
+analyzes them using Anthropic Claude, and displays rich insights on a dashboard.
+
+---
+
+## 🏗️ Tech Stack
+
+| Layer          | Technology                                      |
+|----------------|-------------------------------------------------|
+| Framework      | Next.js 14 (App Router)                         |
+| Language       | TypeScript (strict mode)                        |
+| Styling        | Tailwind CSS + shadcn/ui                        |
+| Database       | Supabase (PostgreSQL)                           |
+| File Storage   | Supabase Storage (bucket: audio-recordings)     |
+| Auth           | Supabase Auth                                   |
+| State          | Zustand (global UI only)                        |
+| Data Fetching  | TanStack Query v5 (React Query)                 |
+| Charts         | Recharts                                        |
+| Audio Player   | Wavesurfer.js                                   |
+| Icons          | Lucide React                                    |
+| Animations     | Framer Motion                                   |
+| Transcription  | OpenAI Whisper API (whisper-1)                  |
+| AI Analysis    | Anthropic Claude (claude-sonnet-4-20250514)     |
+
+---
+
+## 📁 Project Structure
+
+```
+sales-call-intelligence/
+├── app/
+│   ├── (auth)/
+│   │   ├── login/page.tsx
+│   │   └── register/page.tsx
+│   ├── (dashboard)/
+│   │   ├── layout.tsx
+│   │   ├── page.tsx                  # Main dashboard
+│   │   └── calls/
+│   │       ├── page.tsx              # All calls list
+│   │       └── [id]/page.tsx         # Individual call page
+│   └── api/
+│       ├── calls/route.ts            # GET all / POST upload
+│       ├── calls/[id]/route.ts       # GET single call
+│       ├── analyse/route.ts          # POST trigger AI analysis
+│       └── upload/route.ts           # POST audio to Supabase Storage
+├── components/
+│   ├── dashboard/
+│   │   ├── StatsCards.tsx
+│   │   ├── SentimentChart.tsx
+│   │   ├── CallsTable.tsx
+│   │   └── TopKeywords.tsx
+│   ├── call/
+│   │   ├── CallSummary.tsx
+│   │   ├── TalkTimeChart.tsx
+│   │   ├── AgentScoreCard.tsx
+│   │   ├── SentimentTimeline.tsx
+│   │   ├── ActionItems.tsx
+│   │   ├── DiscoveryCoverage.tsx
+│   │   ├── KeywordBadges.tsx
+│   │   └── AudioPlayer.tsx
+│   └── ui/                           # shadcn/ui components only
+├── lib/
+│   ├── ai/
+│   │   ├── analyseCall.ts            # Claude analysis prompt + parser
+│   │   └── transcribe.ts             # OpenAI Whisper transcription
+│   └── supabase/
+│       ├── client.ts                 # Browser client (use client components)
+│       ├── server.ts                 # Server client + service role client
+│       └── middleware.ts             # Session refresh middleware
+├── types/
+│   └── index.ts                      # All shared TypeScript types
+├── middleware.ts                     # Next.js auth middleware
+├── .env.local                        # Environment variables
+└── .cursorrules                      # ← This file
+```
+
+---
+
+## ⚙️ Environment Variables
+
+```env
+NEXT_PUBLIC_SUPABASE_URL=https://xxxx.supabase.co
+NEXT_PUBLIC_SUPABASE_ANON_KEY=eyJ...
+SUPABASE_SERVICE_ROLE_KEY=eyJ...
+ANTHROPIC_API_KEY=sk-ant-...
+OPENAI_API_KEY=sk-...
+```
+
+Never expose SUPABASE_SERVICE_ROLE_KEY or ANTHROPIC_API_KEY to the browser.
+Only use them inside API routes (server-side).
+
+---
+
+## 🗄️ Supabase Database Schema
+
+```sql
+-- CALLS table
+create table public.calls (
+  id                uuid primary key default gen_random_uuid(),
+  user_id           uuid references auth.users(id) on delete cascade,
+  agent_name        text not null,
+  audio_url         text not null,
+  duration          int default 0,
+  status            text default 'PENDING'
+                    check (status in ('PENDING','TRANSCRIBING','ANALYSING','DONE','FAILED')),
+  transcript        text,
+  analysis          jsonb,
+  overall_score     float,
+  sentiment         text,
+  agent_talk_pct    float,
+  customer_talk_pct float,
+  keywords          text[] default '{}',
+  created_at        timestamptz default now(),
+  updated_at        timestamptz default now()
+);
+
+-- ACTION ITEMS table
+create table public.action_items (
+  id        uuid primary key default gen_random_uuid(),
+  call_id   uuid references public.calls(id) on delete cascade,
+  item      text not null,
+  owner     text check (owner in ('agent', 'customer')),
+  deadline  text,
+  done      boolean default false
+);
+
+-- Row Level Security
+alter table public.calls enable row level security;
+alter table public.action_items enable row level security;
+
+create policy "Users see own calls"
+  on public.calls for all using (auth.uid() = user_id);
+
+create policy "Users see own action items"
+  on public.action_items for all using (
+    call_id in (select id from public.calls where user_id = auth.uid())
+  );
+```
+
+---
+
+## 🔐 Supabase Client Usage Rules
+
+| Situation                          | Use                         |
+|------------------------------------|-----------------------------|
+| Client Component ('use client')    | lib/supabase/client.ts      |
+| Server Component / API Route       | lib/supabase/server.ts      |
+| Admin operation (bypass RLS)       | createServiceClient()       |
+| Auth session middleware             | lib/supabase/middleware.ts  |
+
+```typescript
+// lib/supabase/client.ts — Browser only
+import { createBrowserClient } from '@supabase/ssr'
+export function createClient() {
+  return createBrowserClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+  )
+}
+
+// lib/supabase/server.ts — Server only
+import { createServerClient } from '@supabase/ssr'
+import { cookies } from 'next/headers'
+export function createClient() {
+  const cookieStore = cookies()
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    { cookies: { getAll() { return cookieStore.getAll() }, setAll(c) { c.forEach(({ name, value, options }) => cookieStore.set(name, value, options)) } } }
+  )
+}
+export function createServiceClient() {
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!,
+    { cookies: { getAll: () => [], setAll: () => {} } }
+  )
+}
+```
+
+---
+
+## 🎵 Supabase Audio Storage Rules
+
+- Bucket name: `audio-recordings`
+- Max file size: 50MB
+- Accepted formats: mp3, wav, m4a, ogg, flac, aac, webm, mp4
+- File naming convention: `{agentName}_{timestamp}_{originalFilename}`
+- Always use signed URLs (1 hour expiry) — never public URLs
+- Upload via client component using `@supabase/supabase-js` directly
+- Server-side upload uses `createServiceClient()` only
+
+```typescript
+// Upload pattern
+const { error } = await supabase.storage
+  .from('audio-recordings')
+  .upload(filePath, file, { cacheControl: '3600', upsert: false })
+
+// Signed URL pattern (1 hour)
+const { data } = await supabase.storage
+  .from('audio-recordings')
+  .createSignedUrl(filePath, 3600)
+```
+
+---
+
+## 🤖 AI Integration Rules
+
+### Transcription (OpenAI Whisper)
+- Always use model: `whisper-1`
+- File lives in: `lib/ai/transcribe.ts`
+- Update call status to `TRANSCRIBING` before, `ANALYSING` after
+- Store raw transcript in `calls.transcript` (text column)
+
+### Analysis (Anthropic Claude)
+- Always use model: `claude-sonnet-4-20250514`
+- Max tokens: `2000`
+- File lives in: `lib/ai/analyseCall.ts`
+- Always instruct Claude to return ONLY valid JSON — no markdown, no code fences
+- Parse response with: `text.match(/\{[\s\S]*\}/)` then `JSON.parse()`
+- Store full JSON in `calls.analysis` (jsonb column)
+- Also denormalize key fields: `overall_score`, `sentiment`, `agent_talk_pct`, `customer_talk_pct`, `keywords`
+
+### Claude Analysis JSON Output Shape
+```typescript
+{
+  call_summary: string
+  sentiment: {
+    overall: 'Positive' | 'Neutral' | 'Negative'
+    shifts: { timestamp: string; emotion: string; trigger: string }[]
+  }
+  talk_time: {
+    agent_pct: number
+    customer_pct: number
+    assessment: 'Listening effectively' | 'Over-talking' | 'Under-engaging'
+  }
+  discovery_coverage: { topic: string; asked: boolean }[]
+  top_keywords: string[]
+  action_items: { item: string; owner: 'agent' | 'customer'; deadline: string | null }[]
+  agent_scores: {
+    communication_clarity: number   // 0-10
+    politeness: number              // 0-10
+    business_knowledge: number      // 0-10
+    problem_handling: number        // 0-10
+    listening_ability: number       // 0-10
+  }
+  overall_score: number             // 0-10
+  coaching_notes: string
+}
+```
+
+### Discovery Topics to always check
+- Budget Discussion
+- Competitor Comparison
+- Kitchen Size / Scope
+- Cabinet Style Preference
+- Remodeling Full Kitchen?
+- Installation Requirements
+- Delivery Timeline
+- Warranty Concerns
+
+---
+
+## 📊 Dashboard Features
+
+### Main Dashboard (`/dashboard`)
+- Total calls processed
+- Average call score (0–10)
+- Sentiment split — Recharts pie/donut chart (Positive / Neutral / Negative)
+- Average call duration
+- Top keywords badge cloud
+- Action items total count
+- Calls table: agent name · status · score · sentiment · date
+
+### Individual Call Dashboard (`/dashboard/calls/[id]`)
+- Call summary text
+- Wavesurfer.js audio player (synchronized with transcript)
+- Talk time bar — agent % vs customer %
+- Overall score (large number, color-coded green/amber/red)
+- Sentiment timeline (emotion shifts)
+- Agent performance chart (5 dimensions, scored 0–10)
+- Discovery coverage checklist (topics asked vs missed)
+- Top keywords badge grid
+- Action items list with owner + deadline
+- Coaching notes block
+
+---
+
+## 🧩 Component Rules
+
+- Prefer **Server Components** by default
+- Add `'use client'` only when using: useState, useEffect, event handlers, browser APIs
+- All Supabase DB queries in API routes — never query DB directly from client components
+- Use **TanStack Query** for all client-side data fetching (not useEffect + fetch)
+- Use **Zustand** only for global UI state (modals, sidebar, active tab)
+- shadcn/ui components live in `components/ui/` — never modify them directly
+- Custom components live in `components/dashboard/` or `components/call/`
+
+---
+
+## 🎨 UI & Styling Rules
+
+- Use Tailwind utility classes exclusively — no inline styles, no CSS modules
+- Follow shadcn/ui design system: cards, badges, tables, tabs, progress, skeleton
+- Color-code call scores:
+  - 8–10 → green (`text-green-500`, `bg-green-50`)
+  - 5–7  → amber (`text-amber-500`, `bg-amber-50`)
+  - 0–4  → red   (`text-red-500`, `bg-red-50`)
+- Sentiment colors:
+  - Positive → green
+  - Neutral  → slate/gray
+  - Negative → red
+- Always show skeleton loaders while data is loading (use shadcn Skeleton)
+- Always show toast notifications on upload success / error (use shadcn Toast)
+- All tables must be sortable by: date, score, sentiment, agent name
+
+---
+
+## 🔄 Call Status Flow
+
+```
+PENDING → TRANSCRIBING → ANALYSING → DONE
+                                   ↘ FAILED
+```
+
+Update `calls.status` at each step. Show status badge in UI.
+
+---
+
+## 📝 TypeScript Rules
+
+- Strict mode enabled — no `any` unless absolutely unavoidable
+- All shared types defined in `types/index.ts`
+- API responses must be typed — never return untyped `data`
+- Use `Database` type from Supabase generated types when available
+- Zod validation for all API route inputs
+
+```typescript
+// types/index.ts — key types
+export type CallStatus = 'PENDING' | 'TRANSCRIBING' | 'ANALYSING' | 'DONE' | 'FAILED'
+
+export interface Call {
+  id: string
+  user_id: string
+  agent_name: string
+  audio_url: string
+  duration: number
+  status: CallStatus
+  transcript: string | null
+  analysis: CallAnalysis | null
+  overall_score: number | null
+  sentiment: string | null
+  agent_talk_pct: number | null
+  customer_talk_pct: number | null
+  keywords: string[]
+  created_at: string
+  action_items: ActionItem[]
+}
+
+export interface ActionItem {
+  id: string
+  call_id: string
+  item: string
+  owner: 'agent' | 'customer'
+  deadline: string | null
+  done: boolean
+}
+```
+
+---
+
+## 🚫 Never Do This
+
+- ❌ Never use Prisma — use `supabase-js` for all DB operations
+- ❌ Never expose `SUPABASE_SERVICE_ROLE_KEY` in client-side code
+- ❌ Never use `any` type without a comment explaining why
+- ❌ Never call the DB directly from a Client Component
+- ❌ Never use `useEffect` for data fetching — use TanStack Query
+- ❌ Never store audio files in `public/` folder — always use Supabase Storage
+- ❌ Never commit `.env.local` to git
+- ❌ Never use `router.refresh()` as a substitute for proper cache invalidation
+- ❌ Never hardcode user IDs — always read from `supabase.auth.getUser()`
+- ❌ Never skip loading and error states in UI components
+- ❌ Never run npm run build after making changes
+---
+
+## ✅ Always Do This
+
+- ✅ Use `createServiceClient()` for all server-side admin DB operations
+- ✅ Use `createClient()` (browser) inside `'use client'` components
+- ✅ Wrap all Supabase calls in try/catch and handle errors gracefully
+- ✅ Show skeleton loaders while TanStack Query is fetching
+- ✅ Invalidate TanStack Query cache after mutations
+- ✅ Use Supabase signed URLs for audio — never direct storage URLs
+- ✅ Update `calls.status` at every stage of the pipeline
+- ✅ Validate file type and size before uploading (client-side first)
+- ✅ Store action items in a separate `action_items` table (not inside JSONB)
+- ✅ Use `gen_random_uuid()` for all primary keys
+
+---
+
+## 🚀 MVP Build Order
+
+1. Supabase project setup — run SQL schema in Supabase Dashboard
+2. Environment variables — `.env.local` configured
+3. Supabase client setup — `lib/supabase/client.ts` + `server.ts`
+4. Auth — login/register pages using Supabase Auth
+5. Audio upload UI — drag & drop → Supabase Storage
+6. Transcription API route — Whisper → save transcript
+7. Analysis API route — Claude → save JSON analysis
+8. Individual call dashboard — display all analysis fields
+9. Main dashboard — aggregate stats across all calls
+10. Audio player — Wavesurfer.js with synchronized transcript
+11. Polish — skeletons, toasts, error boundaries, responsive layout
+
+---
+
+## 📦 Install Commands
+
+```bash
+# Core
+pnpm add @supabase/supabase-js @supabase/ssr
+pnpm add @anthropic-ai/sdk openai
+pnpm add @tanstack/react-query zustand
+pnpm add recharts wavesurfer.js
+pnpm add framer-motion lucide-react
+pnpm add zod
+
+# shadcn/ui
+npx shadcn@latest init
+npx shadcn@latest add card button badge table tabs progress \
+  avatar dialog sheet skeleton toast input label select
+```
